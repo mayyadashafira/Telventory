@@ -1,5 +1,7 @@
 import asyncio
+import time
 import uuid
+from contextlib import contextmanager
 
 from app.core.config import settings
 from app.core.supabase_client import get_supabase
@@ -28,6 +30,16 @@ SYSTEM_PROMPT = (
     "data already masked for privacy) — that's expected, just answer around "
     "them."
 )
+
+
+@contextmanager
+def timed(label: str):
+    """Cetak durasi satu tahap ke log (lihat di Vercel -> Logs, cari '[timing]')."""
+    t = time.perf_counter()
+    try:
+        yield
+    finally:
+        print(f"[timing] {label}: {time.perf_counter() - t:.2f}s", flush=True)
 
 
 def _get_employee_names() -> list[str]:
@@ -89,16 +101,19 @@ def retrieve_context(query: str, k: int = MATCH_COUNT) -> list[str]:
     pernah dijalankan), ini balikin list kosong — bukan error — supaya
     handle_chat() tetap bisa jawab pakai _aggregate_summary() saja."""
     supabase = get_supabase()
-    query_embedding = embed_text(query)
 
-    res = supabase.rpc(
-        "match_asset_embeddings",
-        {
-            "query_embedding": query_embedding,
-            "match_threshold": MATCH_THRESHOLD,
-            "match_count": k,
-        },
-    ).execute()
+    with timed("embed_text"):
+        query_embedding = embed_text(query)
+
+    with timed("rpc_match"):
+        res = supabase.rpc(
+            "match_asset_embeddings",
+            {
+                "query_embedding": query_embedding,
+                "match_threshold": MATCH_THRESHOLD,
+                "match_count": k,
+            },
+        ).execute()
 
     return [row["description"] for row in (res.data or []) if row.get("description")]
 
@@ -151,6 +166,7 @@ def _call_groq(messages: list[dict]) -> str:
         temperature=0.3,
         max_tokens=800,
     )
+    print(f"[timing] groq usage: {getattr(completion, 'usage', None)}", flush=True)
     return completion.choices[0].message.content or ""
 
 
@@ -172,15 +188,21 @@ def _save_message(conversation_id: str, user_id: int, role: str, content: str) -
 async def handle_chat(
     *, message: str, conversation_id: str | None, history: list[dict], user_id: int
 ) -> dict:
+    t_total = time.perf_counter()
     conversation_id = conversation_id or uuid.uuid4().hex
-    employee_names = _get_employee_names()
+
+    with timed("employee_names"):
+        employee_names = _get_employee_names()
 
     def _build_and_call() -> str:
         # 1) Konteks: ringkasan agregat (selalu ada & akurat) + hasil
         #    similarity search (detail spesifik, best-effort).
-        summary = _aggregate_summary()
+        with timed("aggregate_summary"):
+            summary = _aggregate_summary()
+
         try:
-            details = retrieve_context(message)
+            with timed("retrieve_context_total"):
+                details = retrieve_context(message)
         except Exception as exc:  # noqa: BLE001
             print(f"[rag_service] retrieve_context gagal (diabaikan): {exc}")
             details = []
@@ -191,12 +213,13 @@ async def handle_chat(
 
         # 2) Mask SEMUANYA yang bakal dikirim ke Groq (konteks, histori,
         #    pesan user) sebelum jadi bagian dari prompt.
-        masked_context = mask_text(context_text, employee_names)
-        masked_message = mask_text(message, employee_names)
-        masked_history = mask_payload(
-            [{"role": h.get("role", "user"), "content": h.get("content", "")} for h in history],
-            employee_names,
-        )
+        with timed("masking"):
+            masked_context = mask_text(context_text, employee_names)
+            masked_message = mask_text(message, employee_names)
+            masked_history = mask_payload(
+                [{"role": h.get("role", "user"), "content": h.get("content", "")} for h in history],
+                employee_names,
+            )
 
         groq_messages = [
             {"role": "system", "content": f"{SYSTEM_PROMPT}\n\nInventory context:\n{masked_context}"},
@@ -204,15 +227,20 @@ async def handle_chat(
             {"role": "user", "content": masked_message},
         ]
 
-        reply = _call_groq(groq_messages)
+        with timed("groq"):
+            reply = _call_groq(groq_messages)
+
         # Mask balasan juga, jaga-jaga model "mengulang" sesuatu dari konteks.
-        return mask_text(reply, employee_names)
+        with timed("masking_reply"):
+            return mask_text(reply, employee_names)
 
     # Groq client (dan panggilan Supabase di dalamnya) sinkron/blocking —
     # jalankan di thread terpisah supaya tidak memblokir event loop FastAPI.
     reply = await asyncio.to_thread(_build_and_call)
 
-    _save_message(conversation_id, user_id, "user", message)
-    _save_message(conversation_id, user_id, "assistant", reply)
+    with timed("save_messages"):
+        _save_message(conversation_id, user_id, "user", message)
+        _save_message(conversation_id, user_id, "assistant", reply)
 
+    print(f"[timing] TOTAL handle_chat: {time.perf_counter() - t_total:.2f}s", flush=True)
     return {"reply": reply, "conversationId": conversation_id}
