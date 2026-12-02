@@ -1,17 +1,66 @@
-from functools import lru_cache
+import os
+import tempfile
+import threading
+import time
 from typing import Any
 
 from app.core.config import settings
 
+# ---------------------------------------------------------------------------
+# Di Vercel (serverless) filesystem-nya READ-ONLY, kecuali /tmp. Kalau cache
+# model HuggingFace/fastembed dibiarkan di lokasi default (home user), unduhan
+# model gagal "Read-only file system" lalu fastembed mengulang 3x dengan jeda
+# 3 + 9 + 27 detik = ~39 detik. Itulah penyebab chatbot lambat.
+#
+# Solusi: arahkan SEMUA cache ke direktori sementara (di Vercel = /tmp).
+# Ini harus dijalankan SEBELUM fastembed / huggingface_hub di-import.
+# tempfile.gettempdir() dipakai supaya tetap jalan di lokal (Windows/Linux/Mac).
+# ---------------------------------------------------------------------------
+_TMP = tempfile.gettempdir()
+_CACHE_DIR = os.path.join(_TMP, "fastembed_cache")
 
-@lru_cache
+os.environ.setdefault("HF_HOME", os.path.join(_TMP, "huggingface"))
+os.environ.setdefault("HF_HUB_CACHE", os.path.join(_TMP, "huggingface", "hub"))
+os.environ.setdefault("XDG_CACHE_HOME", os.path.join(_TMP, ".cache"))
+os.environ.setdefault("FASTEMBED_CACHE_PATH", _CACHE_DIR)
+# hf-xet menulis log ke home (read-only di Vercel) -> matikan, pakai unduhan HTTP biasa.
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
+_model = None
+_model_lock = threading.Lock()
+_last_failure_at = 0.0
+_RETRY_AFTER_SECONDS = 300  # kalau gagal load, jangan coba lagi selama 5 menit
+
+
+class EmbeddingUnavailable(RuntimeError):
+    """Model embedding tidak bisa dimuat (mis. gagal unduh)."""
+
+
 def _get_model():
-    # Import di dalam fungsi (bukan di top-level) supaya proses start
-    # server tidak ikut menunggu fastembed selesai load model kalau
-    # modul ini di-import tapi belum tentu dipakai (mis. saat testing).
-    from fastembed import TextEmbedding
+    """Load model sekali per instance. Kalau gagal, 'ingat' kegagalannya
+    sehingga request berikutnya langsung gagal-cepat (bukan menunggu ~39 detik
+    lagi), dan chatbot tetap menjawab memakai ringkasan agregat saja."""
+    global _model, _last_failure_at
 
-    return TextEmbedding(model_name=settings.embedding_model)
+    if _model is not None:
+        return _model
+
+    with _model_lock:
+        if _model is not None:
+            return _model
+
+        if time.time() - _last_failure_at < _RETRY_AFTER_SECONDS:
+            raise EmbeddingUnavailable("Model embedding sedang tidak tersedia (gagal dimuat baru-baru ini).")
+
+        try:
+            # Import di dalam fungsi supaya start server tidak menunggu fastembed.
+            from fastembed import TextEmbedding
+
+            _model = TextEmbedding(model_name=settings.embedding_model, cache_dir=_CACHE_DIR)
+            return _model
+        except Exception:
+            _last_failure_at = time.time()
+            raise
 
 
 def embed_text(text: str) -> list[float]:
