@@ -25,10 +25,16 @@ SYSTEM_PROMPT = (
     "about IT assets (PCs, RAM, SSD/HDD, peripherals, network devices, etc.) "
     "using ONLY the inventory context provided below. If the context doesn't "
     "contain enough information to answer, say so honestly instead of "
-    "guessing. Keep answers concise and specific to the data given. Some "
-    "details in the context may appear as [REDACTED] placeholders (personal "
-    "data already masked for privacy) — that's expected, just answer around "
-    "them."
+    "guessing. Keep answers concise and specific to the data given. "
+    "Always reply in the same language as the user's message (for example, "
+    "reply in Indonesian if the user asks in Indonesian, and reply in English "
+    "if the user asks in English). "
+    "Format your response as plain text only: NEVER use Markdown formatting "
+    "such as **bold**, *italics*, # headings, backticks, or Markdown tables; "
+    "use simple line breaks or plain dashes (-) for lists. "
+    "Some details in the context may appear as [REDACTED] placeholders "
+    "(personal data already masked for privacy) — that's expected, just "
+    "answer around them."
 )
 
 
@@ -232,7 +238,8 @@ async def handle_chat(
 
         # Mask balasan juga, jaga-jaga model "mengulang" sesuatu dari konteks.
         with timed("masking_reply"):
-            return mask_text(reply, employee_names)
+            clean_reply = mask_text(reply, employee_names)
+            return clean_reply.replace("**", "")
 
     # Groq client (dan panggilan Supabase di dalamnya) sinkron/blocking —
     # jalankan di thread terpisah supaya tidak memblokir event loop FastAPI.
