@@ -2,6 +2,7 @@ import asyncio
 import time
 import uuid
 from contextlib import contextmanager
+from collections import Counter
 
 from app.core.config import settings
 from app.core.supabase_client import get_supabase
@@ -65,17 +66,14 @@ def _get_employee_names() -> list[str]:
     except Exception:
         return []
 
-
 def _aggregate_summary() -> str:
-    """Ringkasan cepat & selalu akurat (total unit, breakdown per kategori,
-    status rusak/in use) — dihitung langsung dari master_assets, TIDAK
-    tergantung embedding sama sekali. Ini yang menjawab pertanyaan model
-    "berapa total aset" dengan pasti benar, bukan tebakan dari similarity
-    search (yang lebih cocok untuk pertanyaan spesifik/detail)."""
+    """Ringkasan cepat & selalu akurat (total unit, breakdown per kategori asli,
+    sub-kategori/resource, kondisi, departemen, serta status rusak/in use) —
+    dihitung langsung dari master_assets tanpa bergantung pada embedding."""
     supabase = get_supabase()
     rows = (
         supabase.table("master_assets")
-        .select("category, sub_category, sub_sub, action, condition")
+        .select("category, sub_category, sub_sub, action, condition, dept")
         .execute()
         .data
         or []
@@ -83,8 +81,12 @@ def _aggregate_summary() -> str:
 
     total = len(rows)
     buckets: dict[str, int] = {}
+    main_categories: dict[str, int] = {}
+    conditions: dict[str, int] = {}
+    departments: dict[str, int] = {}
     broken = 0
     in_use = 0
+
     for row in rows:
         resource = resource_from_table_location(
             row.get("category"), row.get("sub_category"), row.get("sub_sub")
@@ -92,20 +94,36 @@ def _aggregate_summary() -> str:
         label = RESOURCE_LABELS.get(resource, resource or "Other")
         buckets[label] = buckets.get(label, 0) + 1
 
+        cat = (row.get("category") or "Uncategorized").strip()
+        main_categories[cat] = main_categories.get(cat, 0) + 1
+
+        cond = (row.get("condition") or "UNKNOWN").strip().upper()
+        conditions[cond] = conditions.get(cond, 0) + 1
+
+        dept = (row.get("dept") or "UNASSIGNED").strip().upper()
+        departments[dept] = departments.get(dept, 0) + 1
+
         action = (row.get("action") or "").upper()
-        condition = (row.get("condition") or "").upper()
-        if action == "BROKEN" or condition in ("BROKEN", "BAD", "VERY BAD"):
+        if action == "BROKEN" or cond in ("BROKEN", "BAD", "VERY BAD"):
             broken += 1
         if action == "IN USE":
             in_use += 1
 
     lines = [f"Total registered assets: {total} unit(s)."]
+    if main_categories:
+        cat_str = ", ".join(f"{k}: {v}" for k, v in sorted(main_categories.items()))
+        lines.append(f"Breakdown by main category: {cat_str}.")
     if buckets:
         breakdown = ", ".join(f"{label}: {count}" for label, count in sorted(buckets.items()))
-        lines.append(f"Breakdown by category: {breakdown}.")
+        lines.append(f"Breakdown by sub-category/resource: {breakdown}.")
+    if conditions:
+        cond_str = ", ".join(f"{k}: {v}" for k, v in sorted(conditions.items()))
+        lines.append(f"Breakdown by condition: {cond_str}.")
+    if departments:
+        dept_str = ", ".join(f"{k}: {v}" for k, v in sorted(departments.items()))
+        lines.append(f"Breakdown by department: {dept_str}.")
     lines.append(f"Currently in use: {in_use}. Broken/problematic: {broken}.")
     return " ".join(lines)
-
 
 def retrieve_context(query: str, k: int = MATCH_COUNT) -> list[str]:
     """Cari k baris master_assets paling relevan dengan pertanyaan user
